@@ -400,6 +400,10 @@ class Nerfstudio(DataParser):
             if ply_file_path:
                 sparse_points = self._load_3D_points(ply_file_path, transform_matrix, scale_factor)
                 if sparse_points is not None:
+                    if "opacities_file_path" in meta:
+                        sparse_points["points3D_opacity"] = self._load_seed_opacities(
+                            data_dir / meta["opacities_file_path"], len(sparse_points["points3D_xyz"])
+                        )
                     metadata.update(sparse_points)
             self.prompted_user = True
 
@@ -457,6 +461,13 @@ class Nerfstudio(DataParser):
             "points3D_rgb": points3D_rgb,
         }
         return out
+
+    def _load_seed_opacities(self, path: Path, n_points: int) -> torch.Tensor:
+        """Loads per-point seed opacities for the .ply points (``opacities_file_path`` in transforms.json)."""
+        opacities = np.load(path).astype(np.float32)
+        if len(opacities) != n_points:
+            raise ValueError(f"{path.name} length {len(opacities)} != PLY vertex count {n_points}")
+        return torch.from_numpy(opacities)
 
     def _get_fname(self, filepath: Path, data_dir: Path, downsample_folder_prefix="images_") -> Path:
         """Get the filename of the image file.

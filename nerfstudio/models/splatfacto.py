@@ -158,9 +158,21 @@ class SplatfactoModelConfig(ModelConfig):
     random_init: bool = False
     """whether to initialize the positions uniformly randomly (not SFM points)"""
     num_random: int = 10000
-    """Number of gaussians to initialize if random init is used"""
+    """Number of gaussians to initialize if random init / non-seed locations are used"""
     random_scale: float = 1.0
     "Size of the cube to initialize random gaussians within"
+    seed_locations: bool = True
+    """If True and seed points are available (and ``random_init`` is False), initialize means from seed XYZ.
+    If False, initialize means randomly in ``random_scale`` (same as ``random_init``)."""
+    seed_scales: bool = False
+    """If True, initialize scales from ``seed_scale_log``. If False, estimate scales from k-nearest neighbors."""
+    seed_scale_log: float = -5.25
+    """Log-scale (stored parameter) used when ``seed_scales`` is True."""
+    seed_opacities: bool = False
+    """If True and seed opacities are in metadata (and seed locations are used), initialize from them.
+    If False, use ``opacity_init`` for all points."""
+    opacity_init: float = 10.0
+    """Initial opacity of gaussians when ``seed_opacities`` is False or seed opacities are unavailable"""
     cluster_gaussians: bool = True
     """If True, cluster gaussians based on their distances"""
     cluster_threshold: float = 0.015
@@ -212,29 +224,35 @@ class SplatfactoModel(Model):
         super().__init__(*args, **kwargs)
 
     def populate_modules(self):
-        if self.seed_points is not None and not self.config.random_init:
+        use_seed_locations = (
+            self.seed_points is not None
+            and not self.config.random_init
+            and self.config.seed_locations
+        )
+        if use_seed_locations:
             means = torch.nn.Parameter(self.seed_points[0])  # (Location, Color)
         else:
             means = torch.nn.Parameter((torch.rand((self.config.num_random, 3)) - 0.5) * self.config.random_scale)
         self.xys_grad_norm = None
         self.max_2Dsize = None
-        distances, _ = self.k_nearest_sklearn(means.data, 3)
-        distances = torch.from_numpy(distances)
-        # find the average of the three nearest neighbors for each point and use that as the scale
-        avg_dist = distances.mean(dim=-1, keepdim=True)
+        if self.config.seed_scales:
+            log_scale = torch.full((means.shape[0], 1), self.config.seed_scale_log)
+        else:
+            # average distance to the three nearest neighbors
+            distances, _ = self.k_nearest_sklearn(means.data, 3)
+            log_scale = torch.log(torch.from_numpy(distances).mean(dim=-1, keepdim=True))
         if self.config.force_isotropic:
-            scale = torch.nn.Parameter(torch.log(avg_dist.repeat(1, 1)))
+            scale = torch.nn.Parameter(log_scale)
             scales = None
         else:
             scale = None
-            scales = torch.nn.Parameter(torch.log(avg_dist.repeat(1, 3)))
+            scales = torch.nn.Parameter(log_scale.repeat(1, 3))
         num_points = means.shape[0]
         quats = torch.nn.Parameter(random_quat_tensor(num_points))
         dim_sh = num_sh_bases(self.config.sh_degree)
 
         if (
-            self.seed_points is not None
-            and not self.config.random_init
+            use_seed_locations
             # We can have colors without points.
             and self.seed_points[1].shape[0] > 0
         ):
@@ -251,7 +269,21 @@ class SplatfactoModel(Model):
             features_dc = torch.tensor(torch.ones(num_points, 3))
             features_rest = torch.tensor(torch.zeros((num_points, dim_sh - 1, 3)))
 
-        opacities = torch.nn.Parameter(10 * torch.ones(num_points, 1))
+        metadata = self.kwargs.get("metadata") or {}
+        seed_opacity = metadata.get("points3D_opacity")
+        use_seed_opacities = self.config.seed_opacities and use_seed_locations
+        if use_seed_opacities and seed_opacity is None:
+            CONSOLE.log(
+                "seed_opacities is set but the dataset has no seed opacities (opacities_file_path); "
+                f"using opacity_init={self.config.opacity_init}"
+            )
+            use_seed_opacities = False
+        if use_seed_opacities:
+            opacities = torch.nn.Parameter(
+                torch.as_tensor(seed_opacity, dtype=torch.float32).reshape(num_points, 1)
+            )
+        else:
+            opacities = torch.nn.Parameter(self.config.opacity_init * torch.ones(num_points, 1))
         gauss_param_dict = {
             "means": means,
             "quats": quats,
