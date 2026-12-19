@@ -469,8 +469,11 @@ class Nerfstudio(DataParser):
 
         if self.downscale_factor is None:
             if self.config.downscale_factor is None:
-                test_img = Image.open(data_dir / filepath)
-                h, w = test_img.size
+                if Path(filepath).suffix.lower() == ".npy":
+                    # PIL can't open .npy
+                    h, w = np.load(data_dir / filepath, mmap_mode="r").shape[:2]
+                else:
+                    w, h = Image.open(data_dir / filepath).size
                 max_res = max(h, w)
                 df = 0
                 while True:

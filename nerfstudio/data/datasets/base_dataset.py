@@ -21,6 +21,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Dict, List, Literal
 
+import cv2
 import numpy as np
 import numpy.typing as npt
 import torch
@@ -58,33 +59,52 @@ class InputDataset(Dataset):
     def __len__(self):
         return len(self._dataparser_outputs.image_filenames)
 
-    def get_numpy_image(self, image_idx: int) -> npt.NDArray[np.uint8]:
+    def get_numpy_image(self, image_idx: int) -> npt.NDArray:
         """Returns the image of shape (H, W, 3 or 4).
+
+        ``.npy`` files are loaded as float32; all other formats are read with
+        PIL as uint8.
 
         Args:
             image_idx: The image index in the dataset.
         """
         image_filename = self._dataparser_outputs.image_filenames[image_idx]
-        pil_image = Image.open(image_filename)
-        if self.scale_factor != 1.0:
-            width, height = pil_image.size
-            newsize = (int(width * self.scale_factor), int(height * self.scale_factor))
-            pil_image = pil_image.resize(newsize, resample=Image.Resampling.BILINEAR)
-        image = np.array(pil_image, dtype="uint8")  # shape is (h, w) or (h, w, 3 or 4)
-        if len(image.shape) == 2:
-            image = image[:, :, None].repeat(3, axis=2)
+        if Path(image_filename).suffix.lower() == ".npy":
+            image = np.load(image_filename)
+            if image.ndim == 2 or image.shape[2] == 1:
+                image = image.reshape(*image.shape[:2], 1).repeat(3, axis=2)
+            if self.scale_factor != 1.0:
+                height, width = image.shape[:2]
+                newsize = (int(width * self.scale_factor), int(height * self.scale_factor))
+                image = cv2.resize(image, newsize, interpolation=cv2.INTER_LINEAR)
+            image = image.astype(np.float32)
+        else:
+            pil_image = Image.open(image_filename)
+            if self.scale_factor != 1.0:
+                width, height = pil_image.size
+                newsize = (int(width * self.scale_factor), int(height * self.scale_factor))
+                pil_image = pil_image.resize(newsize, resample=Image.Resampling.BILINEAR)
+            image = np.array(pil_image, dtype="uint8")  # shape is (h, w) or (h, w, 3 or 4)
+            if len(image.shape) == 2:
+                image = image[:, :, None].repeat(3, axis=2)
+            assert image.dtype == np.uint8
         assert len(image.shape) == 3
-        assert image.dtype == np.uint8
         assert image.shape[2] in [3, 4], f"Image shape of {image.shape} is in correct."
         return image
 
     def get_image_float32(self, image_idx: int) -> Float[Tensor, "image_height image_width num_channels"]:
         """Returns a 3 channel image in float32 torch.Tensor.
 
+        uint8 images are scaled by 1/255; float (``.npy``) images are returned unscaled.
+
         Args:
             image_idx: The image index in the dataset.
         """
-        image = torch.from_numpy(self.get_numpy_image(image_idx).astype("float32") / 255.0)
+        np_image = self.get_numpy_image(image_idx)
+        if np.issubdtype(np_image.dtype, np.floating):
+            image = torch.from_numpy(np_image)
+        else:
+            image = torch.from_numpy(np_image.astype("float32") / 255.0)
         if self._dataparser_outputs.alpha_color is not None and image.shape[-1] == 4:
             assert (self._dataparser_outputs.alpha_color >= 0).all() and (
                 self._dataparser_outputs.alpha_color <= 1
@@ -94,6 +114,8 @@ class InputDataset(Dataset):
 
     def get_image_uint8(self, image_idx: int) -> UInt8[Tensor, "image_height image_width num_channels"]:
         """Returns a 3 channel image in uint8 torch.Tensor.
+
+        Float (``.npy``) images are returned unchanged as float32.
 
         Args:
             image_idx: The image index in the dataset.
