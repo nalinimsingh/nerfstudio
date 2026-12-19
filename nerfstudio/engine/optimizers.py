@@ -83,6 +83,8 @@ class Optimizers:
         self.optimizers = {}
         self.schedulers = {}
         self.parameters = {}
+        # Delay scheduler progress (and keep LR at 0) until step >= start for each group.
+        self.scheduler_start_at: Dict[str, int] = {}
         for param_group_name, params in param_groups.items():
             # For deprecation, catch the camera_opt param group and fix it nicely
             if param_group_name == "camera_opt" and "camera_opt" not in config:
@@ -186,9 +188,32 @@ class Optimizers:
             step: the current step
         """
         for param_group_name, scheduler in self.schedulers.items():
-            scheduler.step()
-            # TODO(ethan): clean this up. why is there indexing into a list?
-            lr = scheduler.get_last_lr()[0]
+            start_at = self.scheduler_start_at.get(param_group_name, 0)
+            if start_at > 0 and not isinstance(scheduler, torch.optim.lr_scheduler.LambdaLR):
+                raise TypeError(
+                    f"Delayed start for '{param_group_name}' needs a LambdaLR scheduler, "
+                    f"got {type(scheduler).__name__}"
+                )
+            if step < start_at:
+                # Hold LR at 0 and do not advance the schedule until start_at.
+                for group in self.optimizers[param_group_name].param_groups:
+                    group["lr"] = 0.0
+                writer.put_scalar(name=f"learning_rate/{param_group_name}", scalar=0.0, step=step)
+                continue
+
+            if start_at > 0:
+                # Restart the LambdaLR schedule relative to start_at so warmup/decay
+                # begin when refinement is first allowed.
+                relative_step = step - start_at
+                for i, group in enumerate(self.optimizers[param_group_name].param_groups):
+                    lr_lambda = scheduler.lr_lambdas[min(i, len(scheduler.lr_lambdas) - 1)]
+                    group["lr"] = scheduler.base_lrs[i] * lr_lambda(relative_step)
+                scheduler.last_epoch = relative_step
+                lr = self.optimizers[param_group_name].param_groups[0]["lr"]
+            else:
+                scheduler.step()
+                # TODO(ethan): clean this up. why is there indexing into a list?
+                lr = scheduler.get_last_lr()[0]
             writer.put_scalar(name=f"learning_rate/{param_group_name}", scalar=lr, step=step)
 
     def load_optimizers(self, loaded_state: Dict[str, Any]) -> None:
