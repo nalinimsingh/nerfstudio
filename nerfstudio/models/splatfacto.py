@@ -222,9 +222,9 @@ class SplatfactoModel(Model):
         distances = torch.from_numpy(distances)
         # find the average of the three nearest neighbors for each point and use that as the scale
         avg_dist = distances.mean(dim=-1, keepdim=True)
-        if(self.config.force_isotropic):
+        if self.config.force_isotropic:
             scale = torch.nn.Parameter(torch.log(avg_dist.repeat(1, 1)))
-            scales = scale.repeat(1, 3)
+            scales = None
         else:
             scale = None
             scales = torch.nn.Parameter(torch.log(avg_dist.repeat(1, 3)))
@@ -252,18 +252,18 @@ class SplatfactoModel(Model):
             features_rest = torch.tensor(torch.zeros((num_points, dim_sh - 1, 3)))
 
         opacities = torch.nn.Parameter(10 * torch.ones(num_points, 1))
-        self.gauss_params = torch.nn.ParameterDict(
-            {
-                "means": means,
-                "scales": scales,
-                "quats": quats,
-                "features_dc": features_dc,
-                "features_rest": features_rest,
-                "opacities": opacities,
-            }
-        )
-        if(self.config.force_isotropic):
-            self.gauss_params["scale"] = scale
+        gauss_param_dict = {
+            "means": means,
+            "quats": quats,
+            "features_dc": features_dc,
+            "features_rest": features_rest,
+            "opacities": opacities,
+        }
+        if self.config.force_isotropic:
+            gauss_param_dict["scale"] = scale
+        else:
+            gauss_param_dict["scales"] = scales
+        self.gauss_params = torch.nn.ParameterDict(gauss_param_dict)
 
         self.camera_optimizer: CameraOptimizer = self.config.camera_optimizer.setup(
             num_cameras=self.num_train_data, device="cpu"
@@ -312,6 +312,8 @@ class SplatfactoModel(Model):
 
     @property
     def scales(self):
+        if self.config.force_isotropic:
+            return self.gauss_params["scale"].repeat(1, 3)
         return self.gauss_params["scales"]
 
     @property
@@ -336,8 +338,20 @@ class SplatfactoModel(Model):
         if "means" in dict:
             # For backwards compatibility, we remap the names of parameters from
             # means->gauss_params.means since old checkpoints have that format
-            for p in ["means", "scales", "quats", "features_dc", "features_rest", "opacities"]:
-                dict[f"gauss_params.{p}"] = dict[p]
+            for p in ["means", "scales", "scale", "quats", "features_dc", "features_rest", "opacities"]:
+                if p in dict:
+                    dict[f"gauss_params.{p}"] = dict[p]
+
+        # Isotropic checkpoints may store only ``scale`` (optimised param) or
+        # only ``scales`` (legacy); the model stores ``scale`` and derives ``scales``.
+        if self.config.force_isotropic:
+            has_scale = "gauss_params.scale" in dict
+            has_scales = "gauss_params.scales" in dict
+            if has_scales and not has_scale:
+                dict["gauss_params.scale"] = dict["gauss_params.scales"][:, :1].clone()
+            if "gauss_params.scales" in dict:
+                del dict["gauss_params.scales"]
+
         newp = dict["gauss_params.means"].shape[0]
         for name, param in self.gauss_params.items():
             old_shape = param.shape
@@ -490,11 +504,12 @@ class SplatfactoModel(Model):
                         torch.cat([param.detach(), split_params[name], dup_params[name]], dim=0)
                     )
                 # append zeros to the max_2Dsize tensor
+                split_scale_key = "scale" if self.config.force_isotropic else "scales"
                 self.max_2Dsize = torch.cat(
                     [
                         self.max_2Dsize,
-                        torch.zeros_like(split_params["scales"][:, 0]),
-                        torch.zeros_like(dup_params["scales"][:, 0]),
+                        torch.zeros_like(split_params[split_scale_key][:, 0]),
+                        torch.zeros_like(dup_params[split_scale_key][:, 0]),
                     ],
                     dim=0,
                 )
@@ -597,7 +612,6 @@ class SplatfactoModel(Model):
                 self.gauss_params["opacities"] = torch.nn.Parameter(opacities)
                 if self.config.force_isotropic:
                     self.gauss_params["scale"] = torch.nn.Parameter(scale)
-                    self.gauss_params["scales"] = scale.repeat(1, 3)
                 else:
                     self.gauss_params["scales"] = torch.nn.Parameter(scales)
                 self.remove_from_all_optim(optimizers, ~keep)
@@ -673,22 +687,25 @@ class SplatfactoModel(Model):
         # step 4, sample new scales
         size_fac = 1.6
         new_scales = torch.log(torch.exp(self.scales[split_mask]) / size_fac).repeat(samps, 1)
-        new_scale = new_scales[:,0:1]
-        self.scales[split_mask] = torch.log(torch.exp(self.scales[split_mask]) / size_fac)
+        new_scale = new_scales[:, 0:1]
+        if self.config.force_isotropic:
+            self.gauss_params["scale"][split_mask] = torch.log(torch.exp(self.gauss_params["scale"][split_mask]) / size_fac)
+        else:
+            self.gauss_params["scales"][split_mask] = torch.log(torch.exp(self.gauss_params["scales"][split_mask]) / size_fac)
         # step 5, sample new quats
         new_quats = self.quats[split_mask].repeat(samps, 1)
-        if self.config.force_isotropic:
-            new_scales = new_scale.repeat(1, 3)
 
         out = {
             "means": new_means,
             "features_dc": new_features_dc,
             "features_rest": new_features_rest,
             "opacities": new_opacities,
-            "scale": new_scale,
-            "scales": new_scales,
             "quats": new_quats,
         }
+        if self.config.force_isotropic:
+            out["scale"] = new_scale
+        else:
+            out["scales"] = new_scales
         for name, param in self.gauss_params.items():
             if name not in out:
                 out[name] = param[split_mask].repeat(samps, 1)
@@ -733,12 +750,12 @@ class SplatfactoModel(Model):
     def get_gaussian_param_groups(self) -> Dict[str, List[Parameter]]:
         # Here we explicitly use the means, scales as parameters so that the user can override this function and
         # specify more if they want to add more optimizable params to gaussians.
-        param_list = ["means", "scales", "quats", "opacities"]
-        if(self.config.force_isotropic):
-            param_list[1] = "scale"
+        scale_param = self.gauss_params["scale"] if self.config.force_isotropic else self.gauss_params["scales"]
         return {
-            name: [self.gauss_params[name]]
-            for name in param_list
+            "means": [self.gauss_params["means"]],
+            "scales": [scale_param],
+            "quats": [self.gauss_params["quats"]],
+            "opacities": [self.gauss_params["opacities"]],
         }
 
     def get_param_groups(self) -> Dict[str, List[Parameter]]:
