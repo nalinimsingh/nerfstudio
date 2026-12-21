@@ -42,6 +42,7 @@ from nerfstudio.data.scene_box import OrientedBox
 from nerfstudio.engine.callbacks import TrainingCallback, TrainingCallbackAttributes, TrainingCallbackLocation
 from nerfstudio.engine.optimizers import Optimizers
 from nerfstudio.models.base_model import Model, ModelConfig
+from nerfstudio.utils import writer
 from nerfstudio.utils.colors import get_color
 from nerfstudio.utils.misc import torch_compile
 from nerfstudio.utils.rich_utils import CONSOLE
@@ -142,11 +143,16 @@ class SplatfactoModelConfig(ModelConfig):
     reset_alpha_every: int = 30
     """Every this many refinement steps, reset the alpha"""
     densify_grad_thresh: float = 0.005
-    """threshold of positional gradient norm for densifying gaussians"""
+    """threshold of 2D positional gradient norm for densifying gaussians
+    (see ``split_requires_high_grad`` and ``duplicate_gaussians``)"""
     densify_size_thresh: float = 0.01
-    """below this size, gaussians are *duplicated*, otherwise split"""
-    n_split_samples: int = 2
+    """gaussians larger than this are split; smaller ones are duplicated if ``duplicate_gaussians``"""
+    split_requires_high_grad: bool = True
+    """If True, only split gaussians whose average 2D positional gradient exceeds ``densify_grad_thresh``."""
+    n_split_samples: int = 7
     """number of samples to split gaussians into"""
+    duplicate_gaussians: bool = True
+    """If True, duplicate small gaussians whose average 2D positional gradient exceeds ``densify_grad_thresh``."""
     sh_degree_interval: int = 1000
     """every n intervals turn on another sh degree"""
     cull_screen_size: float = 0.15
@@ -516,6 +522,8 @@ class SplatfactoModel(Model):
                 self.step < self.config.stop_split_at
                 and self.step % reset_interval > self.num_train_data + self.config.refine_every
             )
+            num_split = 0
+            num_dup = 0
             if do_densification:
                 # then we densify
                 assert self.xys_grad_norm is not None and self.vis_counts is not None and self.max_2Dsize is not None
@@ -524,12 +532,19 @@ class SplatfactoModel(Model):
                 splits = (self.scales.exp().max(dim=-1).values > self.config.densify_size_thresh).squeeze()
                 if self.step < self.config.stop_screen_size_at:
                     splits |= (self.max_2Dsize > self.config.split_screen_size).squeeze()
-                splits &= high_grads
+                if self.config.split_requires_high_grad:
+                    splits &= high_grads
                 nsamps = self.config.n_split_samples
+                num_split = int(splits.sum().item())
                 split_params = self.split_gaussians(splits, nsamps)
 
-                dups = (self.scales.exp().max(dim=-1).values <= self.config.densify_size_thresh).squeeze()
-                dups &= high_grads
+                if self.config.duplicate_gaussians:
+                    dups = (self.scales.exp().max(dim=-1).values <= self.config.densify_size_thresh).squeeze()
+                    dups &= high_grads
+                    dups &= ~splits  # split parents are removed; don't duplicate them
+                else:
+                    dups = torch.zeros_like(splits)
+                num_dup = int(dups.sum().item())
                 dup_params = self.dup_gaussians(dups)
                 for name, param in self.gauss_params.items():
                     self.gauss_params[name] = torch.nn.Parameter(
@@ -648,6 +663,9 @@ class SplatfactoModel(Model):
                     self.gauss_params["scales"] = torch.nn.Parameter(scales)
                 self.remove_from_all_optim(optimizers, ~keep)
 
+            writer.put_scalar(name="Gaussians/Split Count", scalar=num_split, step=step)
+            writer.put_scalar(name="Gaussians/Dup Count", scalar=num_dup, step=step)
+
             if self.step < self.config.stop_split_at and self.step % reset_interval == self.config.refine_every:
                 # Reset value is set to be twice of the cull_alpha_thresh
                 reset_value = self.config.cull_alpha_thresh * 2.0
@@ -697,35 +715,53 @@ class SplatfactoModel(Model):
 
         return culls
 
+    @staticmethod
+    def _split_offset_directions(num_samples: int, device, dtype):
+        """Local-frame offset unit directions: center, then ±x, ±y, ±z (repeated if num_samples > 7).
+
+        For ``num_samples == 7``: one child at the parent center and two along each local axis.
+        """
+        dirs = torch.zeros(num_samples, 3, device=device, dtype=dtype)
+        axis_signs = [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)]
+        for k in range(1, num_samples):
+            axis, sign = axis_signs[(k - 1) % 6]
+            ring = (k - 1) // 6 + 1
+            dirs[k, axis] = sign * ring
+        return dirs
+
     def split_gaussians(self, split_mask, samps):
         """
         This function splits gaussians that are too large
         """
         n_splits = split_mask.sum().item()
         CONSOLE.log(f"Splitting {split_mask.sum().item()/self.num_points} gaussians: {n_splits}/{self.num_points}")
-        centered_samples = torch.randn((samps * n_splits, 3), device=self.device)  # Nx3 of axis-aligned scales
-        scaled_samples = (
-            torch.exp(self.scales[split_mask].repeat(samps, 1)) * centered_samples
-        )  # how these scales are rotated
-        quats = self.quats[split_mask] / self.quats[split_mask].norm(dim=-1, keepdim=True)  # normalize them first
-        rots = quat_to_rotmat(quats.repeat(samps, 1))  # how these scales are rotated
-        rotated_samples = torch.bmm(rots, scaled_samples[..., None]).squeeze()
-        new_means = rotated_samples + self.means[split_mask].repeat(samps, 1)
+        parent_means = self.means[split_mask]
+        parent_scales = torch.exp(self.scales[split_mask])
+        if samps == 1:
+            new_means = parent_means
+        else:
+            local_dirs = self._split_offset_directions(samps, self.device, parent_means.dtype)
+            local_offsets = parent_scales.unsqueeze(1) * local_dirs.unsqueeze(0)
+            quats = self.quats[split_mask] / self.quats[split_mask].norm(dim=-1, keepdim=True)
+            rots = quat_to_rotmat(quats)
+            rotated_offsets = torch.einsum("nij,nsj->nsi", rots, local_offsets)
+            new_means = (parent_means.unsqueeze(1) + rotated_offsets).reshape(n_splits * samps, 3)
         # step 2, sample new colors
-        new_features_dc = self.features_dc[split_mask].repeat(samps, 1)
-        new_features_rest = self.features_rest[split_mask].repeat(samps, 1, 1)
+        new_features_dc = self.features_dc[split_mask].repeat_interleave(samps, dim=0)
+        new_features_rest = self.features_rest[split_mask].repeat_interleave(samps, dim=0)
         # step 3, sample new opacities
-        new_opacities = self.opacities[split_mask].repeat(samps, 1)
-        # step 4, sample new scales
-        size_fac = 1.6
-        new_scales = torch.log(torch.exp(self.scales[split_mask]) / size_fac).repeat(samps, 1)
+        new_opacities = self.opacities[split_mask].repeat_interleave(samps, dim=0)
+        # step 4, sample new scales (1/3 parent size so axis-aligned children tile the parent)
+        size_fac = 3.0
+        split_scales = self.scales[split_mask]
+        new_scales = torch.log(torch.exp(split_scales) / size_fac).repeat_interleave(samps, dim=0)
         new_scale = new_scales[:, 0:1]
         if self.config.force_isotropic:
             self.gauss_params["scale"][split_mask] = torch.log(torch.exp(self.gauss_params["scale"][split_mask]) / size_fac)
         else:
             self.gauss_params["scales"][split_mask] = torch.log(torch.exp(self.gauss_params["scales"][split_mask]) / size_fac)
         # step 5, sample new quats
-        new_quats = self.quats[split_mask].repeat(samps, 1)
+        new_quats = self.quats[split_mask].repeat_interleave(samps, dim=0)
 
         out = {
             "means": new_means,
@@ -740,7 +776,7 @@ class SplatfactoModel(Model):
             out["scales"] = new_scales
         for name, param in self.gauss_params.items():
             if name not in out:
-                out[name] = param[split_mask].repeat(samps, 1)
+                out[name] = param[split_mask].repeat_interleave(samps, dim=0)
         return out
 
     def dup_gaussians(self, dup_mask):
