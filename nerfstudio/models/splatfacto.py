@@ -244,6 +244,8 @@ class SplatfactoModelConfig(ModelConfig):
     """
     camera_optimizer: CameraOptimizerConfig = field(default_factory=lambda: CameraOptimizerConfig(mode="off"))
     """Config of the camera optimizer to use"""
+    camera_optimizer_start_at: int = 0
+    """Only apply and optimize camera pose refinements once ``step >=`` this value."""
 
 
 class SplatfactoModel(Model):
@@ -1045,6 +1047,13 @@ class SplatfactoModel(Model):
             assert training_callback_attributes.pipeline is not None
             self.build_support(training_callback_attributes.pipeline.datamanager)
         cbs.append(TrainingCallback([TrainingCallbackLocation.BEFORE_TRAIN_ITERATION], self.step_cb))
+        cbs.append(
+            TrainingCallback(
+                [TrainingCallbackLocation.BEFORE_TRAIN_ITERATION],
+                self._gate_camera_opt_schedule,
+                args=[training_callback_attributes.optimizers],
+            )
+        )
         # The order of these matters
         cbs.append(
             TrainingCallback(
@@ -1072,6 +1081,29 @@ class SplatfactoModel(Model):
 
     def step_cb(self, step):
         self.step = step
+
+    def _gate_camera_opt_schedule(self, optimizers: Optimizers, step: int) -> None:
+        """Delay the camera_opt LR schedule until ``camera_optimizer_start_at``."""
+        if optimizers is None or "camera_opt" not in optimizers.optimizers:
+            return
+        start_at = self.config.camera_optimizer_start_at
+        optimizers.scheduler_start_at["camera_opt"] = start_at
+        if step < start_at:
+            # Also zero before the first scheduler_step_all (optimizer still has lr_init).
+            for group in optimizers.optimizers["camera_opt"].param_groups:
+                group["lr"] = 0.0
+            return
+        if start_at <= 0 or "camera_opt" not in optimizers.schedulers:
+            return
+        # Prime LR for this iteration from the delayed schedule so the first active
+        # optimizer step is not a leftover zero from the hold period.
+        scheduler = optimizers.schedulers["camera_opt"]
+        if not hasattr(scheduler, "lr_lambdas"):
+            return
+        relative_step = step - start_at
+        for i, group in enumerate(optimizers.optimizers["camera_opt"].param_groups):
+            lr_lambda = scheduler.lr_lambdas[min(i, len(scheduler.lr_lambdas) - 1)]
+            group["lr"] = scheduler.base_lrs[i] * lr_lambda(relative_step)
 
     def get_gaussian_param_groups(self) -> Dict[str, List[Parameter]]:
         # Here we explicitly use the means, scales as parameters so that the user can override this function and
@@ -1144,10 +1176,12 @@ class SplatfactoModel(Model):
             print("Called get_outputs with not a camera")
             return {}
 
-        if self.training:
+        if self.training and self.step >= self.config.camera_optimizer_start_at:
             assert camera.shape[0] == 1, "Only one camera at a time"
             optimized_camera_to_world = self.camera_optimizer.apply_to_camera(camera)
         else:
+            if self.training:
+                assert camera.shape[0] == 1, "Only one camera at a time"
             optimized_camera_to_world = camera.camera_to_worlds
 
         # cropping
@@ -1332,7 +1366,7 @@ class SplatfactoModel(Model):
             "scale_reg": scale_reg,
         }
 
-        if self.training:
+        if self.training and self.step >= self.config.camera_optimizer_start_at:
             # Add loss from camera optimizer
             self.camera_optimizer.get_loss_dict(loss_dict)
 
