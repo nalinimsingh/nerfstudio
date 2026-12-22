@@ -198,6 +198,26 @@ class SplatfactoModelConfig(ModelConfig):
     cluster_threshold_schedule_steps: int = 0
     """Total steps over which to ramp the clustering threshold. ``0`` (default)
     ramps from step 0 until ``stop_split_at``."""
+    random_add_count: int = 0
+    """Gaussians added at random positions inside the particle at each refinement
+    before ``random_add_stop_at``. ``0`` (default) disables insertion."""
+    random_add_stop_at: int = 10000
+    """Stop random insertion at this step."""
+    random_add_min_distance: float = 0.015
+    """A random position is kept only if its nearest existing Gaussian is at least this far
+    away, so insertions land in gaps rather than on existing atoms."""
+    random_add_max_distance: float = 0.03
+    """A random position is kept only if its nearest existing Gaussian is within this distance,
+    so insertions stay inside the particle."""
+    support_cull: bool = False
+    """If True, at each refinement delete Gaussians whose center projects outside the particle
+    support in any training view. Centers that fall outside a view's frame are not counted."""
+    support_threshold_fraction: float = 0.05
+    """A pixel is in a view's support if the smoothed projection exceeds this fraction of its peak."""
+    support_smoothing_px: float = 2.0
+    """Gaussian smoothing (pixels) applied to each projection before thresholding."""
+    support_dilation_px: int = 3
+    """Dilation (pixels) applied to each support mask after filling holes."""
     ssim_lambda: float = 0.0
     """weight of ssim loss"""
     stop_split_at: int = 15000
@@ -720,9 +740,28 @@ class SplatfactoModel(Model):
             if deleted_mask is not None:
                 self.remove_from_all_optim(optimizers, deleted_mask)
 
+            num_random_added = 0
+            if self.config.random_add_count > 0 and self.step < self.config.random_add_stop_at:
+                num_random_added = self.add_random_gaussians(optimizers, self.config.random_add_count)
+
+            num_support_culled = 0
+            if self.config.support_cull:
+                outside = self.outside_support_mask()
+                num_support_culled = int(outside.sum().item())
+                if num_support_culled:
+                    for name, param in self.gauss_params.items():
+                        self.gauss_params[name] = torch.nn.Parameter(param[~outside])
+                    self.remove_from_all_optim(optimizers, outside)
+                    CONSOLE.log(
+                        f"Support culled {num_support_culled} gaussians ({self.num_points} remaining)"
+                    )
+
             writer.put_scalar(name="Gaussians/Split Count", scalar=num_split, step=step)
             writer.put_scalar(name="Gaussians/Dup Count", scalar=num_dup, step=step)
             writer.put_scalar(name="Gaussians/Clustered Count", scalar=num_clustered, step=step)
+            writer.put_scalar(name="Gaussians/Random Added Count", scalar=num_random_added, step=step)
+            writer.put_scalar(name="Gaussians/Support Culled Count", scalar=num_support_culled, step=step)
+            writer.put_scalar(name="Gaussians/Total Count", scalar=self.num_points, step=step)
 
             if self.step < self.config.stop_split_at and self.step % reset_interval == self.config.refine_every:
                 # Reset value is set to be twice of the current scheduled cull threshold
@@ -741,6 +780,97 @@ class SplatfactoModel(Model):
             self.xys_grad_norm = None
             self.vis_counts = None
             self.max_2Dsize = None
+
+    def add_random_gaussians(self, optimizers: Optimizers, count: int, max_rounds: int = 20) -> int:
+        """Add up to ``count`` Gaussians at uniform random positions inside the particle.
+
+        Positions are drawn in the bounding box of the current means and kept when the nearest
+        existing Gaussian is between ``random_add_min_distance`` and ``random_add_max_distance``.
+        Each new Gaussian copies the scale, rotation, and color of a random existing one and
+        starts at ``opacity_init`` with zeroed optimizer state. Returns the number added.
+        """
+        from sklearn.neighbors import NearestNeighbors
+
+        if self.num_points == 0:
+            return 0
+        means = self.means.detach()
+        existing = means.cpu().numpy()
+        lower, upper = existing.min(axis=0), existing.max(axis=0)
+        tree = NearestNeighbors(n_neighbors=1).fit(existing)
+        accepted = []
+        n_accepted = 0
+        for _ in range(max_rounds):
+            candidates = lower + np.random.rand(4 * count, 3) * (upper - lower)
+            distances = tree.kneighbors(candidates, return_distance=True)[0][:, 0]
+            keep = (distances >= self.config.random_add_min_distance) & (
+                distances <= self.config.random_add_max_distance
+            )
+            accepted.append(candidates[keep])
+            n_accepted += int(keep.sum())
+            if n_accepted >= count:
+                break
+        positions = np.concatenate(accepted, axis=0)[:count]
+        if len(positions) == 0:
+            return 0
+
+        num_new = len(positions)
+        source = torch.randint(0, self.num_points, (num_new,), device=self.device)
+        new_params = {name: param[source].detach().clone() for name, param in self.gauss_params.items()}
+        new_params["means"] = torch.as_tensor(positions, dtype=means.dtype, device=self.device)
+        new_params["opacities"] = torch.full_like(new_params["opacities"], self.config.opacity_init)
+        for name, param in self.gauss_params.items():
+            self.gauss_params[name] = torch.nn.Parameter(torch.cat([param.detach(), new_params[name]], dim=0))
+        self.dup_in_all_optim(optimizers, source, 1)
+        CONSOLE.log(f"Randomly added {num_new} gaussians inside the particle ({self.num_points} total)")
+        return num_new
+
+    def build_support(self, datamanager) -> None:
+        """Per-view particle support masks and the training cameras they belong to."""
+        from scipy.ndimage import binary_dilation, binary_fill_holes, gaussian_filter
+
+        masks = []
+        for data in datamanager.cached_train:
+            image = data["image"].float()
+            image = image.mean(dim=-1) if image.dim() == 3 else image
+            smoothed = gaussian_filter(image.cpu().numpy(), self.config.support_smoothing_px)
+            mask = binary_fill_holes(smoothed > self.config.support_threshold_fraction * smoothed.max())
+            if self.config.support_dilation_px > 0:
+                mask = binary_dilation(mask, iterations=self.config.support_dilation_px)
+            masks.append(torch.from_numpy(mask))
+        cameras = datamanager.train_dataset.cameras
+        # A plain dict, so the masks and cameras stay out of the model state dict.
+        self._support = {
+            "masks": torch.stack(masks).to(self.device),
+            "cameras": cameras.to(self.device),
+        }
+        coverage = self._support["masks"].float().mean().item()
+        CONSOLE.log(f"Support masks for {len(masks)} views (mean coverage {coverage:.3f})")
+
+    def outside_support_mask(self) -> torch.Tensor:
+        """Gaussians whose center projects outside the support of at least one training view."""
+        support = getattr(self, "_support", None)
+        if support is None:
+            raise RuntimeError("support_cull is on but build_support was never called")
+        masks, cameras = support["masks"], support["cameras"]
+        means = self.means.detach()
+        outside = torch.zeros(self.num_points, dtype=torch.bool, device=self.device)
+        height, width = masks.shape[1:]
+        for index in range(masks.shape[0]):
+            camera = cameras[index : index + 1]
+            if camera.metadata is None:
+                camera.metadata = {}
+            camera.metadata["cam_idx"] = index
+            camera_to_world = self.camera_optimizer.apply_to_camera(camera).detach()
+            viewmat = get_viewmat(camera_to_world)[0]
+            K = camera.get_intrinsics_matrices()[0].to(self.device)
+            camera_xyz = means @ viewmat[:3, :3].T + viewmat[:3, 3]
+            u = torch.floor(K[0, 0] * camera_xyz[:, 0] + K[0, 2]).long()
+            v = torch.floor(K[1, 1] * camera_xyz[:, 1] + K[1, 2]).long()
+            in_frame = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+            inside = torch.ones_like(in_frame)
+            inside[in_frame] = masks[index][v[in_frame], u[in_frame]]
+            outside |= ~inside
+        return outside
 
     def _slice_densify_stats(self, deleted_mask: torch.Tensor):
         """Keep densification accumulators aligned when gaussians are removed mid-interval."""
@@ -911,6 +1041,9 @@ class SplatfactoModel(Model):
         self, training_callback_attributes: TrainingCallbackAttributes
     ) -> List[TrainingCallback]:
         cbs = []
+        if self.config.support_cull:
+            assert training_callback_attributes.pipeline is not None
+            self.build_support(training_callback_attributes.pipeline.datamanager)
         cbs.append(TrainingCallback([TrainingCallbackLocation.BEFORE_TRAIN_ITERATION], self.step_cb))
         # The order of these matters
         cbs.append(
