@@ -191,7 +191,13 @@ class SplatfactoModelConfig(ModelConfig):
     cluster_gaussians: bool = True
     """If True, cluster gaussians based on their distances"""
     cluster_threshold: float = 0.015
-    """Threshold for clustering gaussians"""
+    """Final clustering distance threshold at the end of the schedule."""
+    cluster_threshold_start: Optional[float] = None
+    """Initial clustering threshold at step 0 of the schedule. Ramps linearly to
+    ``cluster_threshold``. ``None`` (default) keeps the threshold fixed at ``cluster_threshold``."""
+    cluster_threshold_schedule_steps: int = 0
+    """Total steps over which to ramp the clustering threshold. ``0`` (default)
+    ramps from step 0 until ``stop_split_at``."""
     ssim_lambda: float = 0.0
     """weight of ssim loss"""
     stop_split_at: int = 15000
@@ -533,9 +539,125 @@ class SplatfactoModel(Model):
             )
             num_split = 0
             num_dup = 0
+            num_clustered = 0
             if do_densification:
-                # then we densify
                 assert self.xys_grad_norm is not None and self.vis_counts is not None and self.max_2Dsize is not None
+
+                def find_unique_clusters(distance_threshold):
+                    """
+                    Clusters nearby Gaussian points and merges each cluster into one Gaussian.
+
+                    Args:
+                        distance_threshold (float): Maximum distance between points to be considered part of the same cluster.
+
+                    Returns:
+                        Tuple containing:
+                            keep (torch.Tensor): Boolean mask indicating which points to keep
+                            cluster_means (torch.Tensor): Opacity × σ²-weighted mean position of each remaining cluster
+                            cluster_scales (torch.Tensor): Merged scales for each remaining cluster,
+                                σ = max(max(σ_i), ½ × max pairwise distance between merged means)
+                            cluster_opacities (torch.Tensor): Merged opacities, set so each merged Gaussian has the
+                                same total projected intensity (opacity × σ²) as its cluster members combined
+                            densify_stats (tuple): Aggregated (xys_grad_norm, vis_counts,
+                                max_2Dsize) for kept representatives
+                    """
+                    device = self.means.device
+                    num_points = self.means.size(0)
+                    # Too memory intensive for large number of Gaussians
+                    # dist_matrix = torch.cdist(self.means, self.means).to(device)
+
+                    # Get 20 nearest neighbors for each point using sklearn
+                    k = 20
+                    distances, indices = self.k_nearest_sklearn(self.means, k, exclude_self=False)
+                    distances = torch.from_numpy(distances).to(self.means.device)
+                    indices = torch.from_numpy(indices).to(self.means.device, dtype=torch.long)
+
+                    keep = torch.ones(num_points, dtype=torch.bool, device=device)
+                    cluster_means = torch.zeros_like(self.means)
+                    cluster_scales = torch.zeros_like(self.scales)
+                    cluster_opacities = torch.zeros_like(self.opacities)
+
+                    cluster_xys_grad_norm = torch.zeros_like(self.xys_grad_norm)
+                    cluster_vis_counts = torch.zeros_like(self.vis_counts)
+                    cluster_max_2Dsize = torch.zeros_like(self.max_2Dsize)
+
+                    for i in range(num_points):
+                        # If the point has already been marked as redundant, skip it
+                        if not keep[i]:
+                            continue
+
+                        # Find points within threshold distance of neighbor
+                        # Average the means/scales/opacities of the neighbors
+                        neighbors = torch.zeros(num_points, dtype=torch.bool, device=device)
+                        neighbors[indices[i]] = (distances[i] < distance_threshold) & keep[indices[i]]
+
+                        cluster_points = self.means[neighbors]
+                        physical_scales = torch.exp(self.scales[neighbors])
+                        sigma_i = physical_scales.amax(dim=-1)
+                        max_sigma_i = sigma_i.max()
+                        opacity_i = torch.clamp(
+                            self.opacities[neighbors].squeeze(-1), min=0.0
+                        )
+                        # Approximate integrated projected contribution as
+                        # opacity * sigma^2 and use it to place the merged Gaussian.
+                        opacity_area_i = opacity_i * sigma_i.square()
+                        total_opacity_area = opacity_area_i.sum()
+                        weighted_mean = (
+                            opacity_area_i[:, None] * cluster_points
+                        ).sum(dim=0) / total_opacity_area.clamp_min(1e-12)
+                        cluster_mean = torch.where(
+                            total_opacity_area > 1e-12,
+                            weighted_mean,
+                            cluster_points.mean(dim=0),
+                        )
+                        cluster_means[i] = cluster_mean
+
+                        if cluster_points.shape[0] > 1:
+                            max_pairwise = torch.pdist(cluster_points).max()
+                        else:
+                            max_pairwise = torch.zeros((), device=device, dtype=physical_scales.dtype)
+                        merged_sigma = max_sigma_i
+                        cluster_scales[i] = torch.log(merged_sigma)
+
+                        # Preserve opacity-weighted projected area:
+                        # alpha_new * sigma_new^2 = sum(alpha_i * sigma_i^2).
+                        merged_opacity = (
+                            total_opacity_area
+                            / merged_sigma.square().clamp_min(1e-12)
+                        )
+                        cluster_opacities[i] = merged_opacity
+
+                        cluster_xys_grad_norm[i] = self.xys_grad_norm[neighbors].sum()
+                        cluster_vis_counts[i] = self.vis_counts[neighbors].sum()
+                        cluster_max_2Dsize[i] = self.max_2Dsize[neighbors].max()
+
+                        # Only keep point i, mark its neighbors as redundant
+                        keep[neighbors] = False
+                        keep[i] = True
+
+                    densify_stats = (cluster_xys_grad_norm[keep], cluster_vis_counts[keep], cluster_max_2Dsize[keep])
+
+                    return keep, cluster_means[keep], cluster_scales[keep], cluster_opacities[keep], densify_stats
+
+                if self.config.cluster_gaussians:
+                    threshold = self._current_cluster_threshold()
+                    num_points_before_cluster = self.num_points
+                    keep, means, scales, opacities, densify_stats = find_unique_clusters(threshold)
+                    num_clustered = num_points_before_cluster - int(keep.sum().item())
+                    scale = scales[:,0:1]
+                    print(f"Keeping {keep.sum().item()}/{num_points_before_cluster} gaussians (threshold={threshold:.4f})")
+                    self.xys_grad_norm, self.vis_counts, self.max_2Dsize = densify_stats
+                    for name, param in self.gauss_params.items():
+                        self.gauss_params[name] = torch.nn.Parameter(param[keep])
+                    self.gauss_params["means"] = torch.nn.Parameter(means)
+                    self.gauss_params["opacities"] = torch.nn.Parameter(opacities)
+                    if self.config.force_isotropic:
+                        self.gauss_params["scale"] = torch.nn.Parameter(scale)
+                    else:
+                        self.gauss_params["scales"] = torch.nn.Parameter(scales)
+                    self.remove_from_all_optim(optimizers, ~keep)
+
+                # then we densify
                 avg_grad_norm = (self.xys_grad_norm / self.vis_counts) * 0.5 * max(self.last_size[0], self.last_size[1])
                 high_grads = (avg_grad_norm > self.config.densify_grad_thresh).squeeze()
                 splits = (self.scales.exp().max(dim=-1).values > self.config.densify_size_thresh).squeeze()
@@ -598,82 +720,9 @@ class SplatfactoModel(Model):
             if deleted_mask is not None:
                 self.remove_from_all_optim(optimizers, deleted_mask)
 
-            def find_unique_clusters(distance_threshold):
-                """
-                Clusters nearby Gaussian points and merges them by averaging their parameters.
-
-                Args:
-                    distance_threshold (float): Maximum distance between points to be considered part of the same cluster.
-
-                Returns:
-                    Tuple containing:
-                        keep (torch.Tensor): Boolean mask indicating which points to keep
-                        cluster_means (torch.Tensor): Averaged positions for each remaining cluster
-                        cluster_scales (torch.Tensor): Averaged scales for each remaining cluster 
-                        cluster_opacities (torch.Tensor): Averaged opacities for each remaining cluster
-                """
-                device = self.means.device
-                num_points = self.means.size(0)
-                # Too memory intensive for large number of Gaussians
-                # dist_matrix = torch.cdist(self.means, self.means).to(device)
-
-                # Get 20 nearest neighbors for each point using sklearn
-                k = 20
-                distances, indices = self.k_nearest_sklearn(self.means, k, exclude_self=False)
-                distances = torch.from_numpy(distances).to(self.means.device)
-                indices = torch.from_numpy(indices).to(self.means.device, dtype=torch.long)
-                
-
-                keep = torch.ones(num_points, dtype=torch.bool, device=device)               
-                cluster_means = torch.zeros_like(self.means)
-                cluster_scales = torch.zeros_like(self.scales)
-                cluster_opacities = torch.zeros_like(self.opacities)
-                
-                for i in range(num_points):
-                    # If the point has already been marked as redundant, skip it
-                    if not keep[i]:
-                        continue
-                    
-                    # Find points within threshold distance of neighbor
-                    # Average the means/scales/opacities of the neighbors
-                    neighbors = torch.zeros(num_points, dtype=torch.bool, device=device)
-                    neighbors[indices[i]] = (distances[i] < distance_threshold) & keep[indices[i]]
-
-                    cluster_points = self.means[neighbors]
-                    cluster_mean = (cluster_points).mean(dim=0)
-                    cluster_means[i] = cluster_mean
-
-                    physical_scales = torch.exp(self.scales[neighbors])
-                    physical_mean = physical_scales.mean(dim=0)
-                    cluster_scales[i] = torch.log(physical_mean)
-
-                    cluster_opacity = self.opacities[neighbors].mean(dim=0)
-                    cluster_opacities[i] = cluster_opacity
-                    
-                    # Only keep point i, mark its neighbors as redundant
-                    keep[neighbors] = False
-                    keep[i] = True
-                
-                # Return both the keep mask and cluster means
-                return keep, cluster_means[keep], cluster_scales[keep], cluster_opacities[keep]
-
-            if(self.step < self.config.stop_split_at and self.config.cluster_gaussians):
-                threshold = self.config.cluster_threshold
-                keep, means, scales, opacities = find_unique_clusters(threshold)
-                scale = scales[:,0:1]
-                print(f"Keeping {keep.sum().item()}/{self.num_points} gaussians")
-                for name, param in self.gauss_params.items():
-                    self.gauss_params[name] = torch.nn.Parameter(param[keep])
-                self.gauss_params["means"] = torch.nn.Parameter(means)
-                self.gauss_params["opacities"] = torch.nn.Parameter(opacities)
-                if self.config.force_isotropic:
-                    self.gauss_params["scale"] = torch.nn.Parameter(scale)
-                else:
-                    self.gauss_params["scales"] = torch.nn.Parameter(scales)
-                self.remove_from_all_optim(optimizers, ~keep)
-
             writer.put_scalar(name="Gaussians/Split Count", scalar=num_split, step=step)
             writer.put_scalar(name="Gaussians/Dup Count", scalar=num_dup, step=step)
+            writer.put_scalar(name="Gaussians/Clustered Count", scalar=num_clustered, step=step)
 
             if self.step < self.config.stop_split_at and self.step % reset_interval == self.config.refine_every:
                 # Reset value is set to be twice of the current scheduled cull threshold
@@ -711,6 +760,19 @@ class SplatfactoModel(Model):
             return stop
         if self.config.cull_alpha_schedule_steps > 0:
             duration = self.config.cull_alpha_schedule_steps
+        else:
+            duration = max(1, self.config.stop_split_at)
+        progress = min(1.0, self.step / duration)
+        return start + progress * (stop - start)
+
+    def _current_cluster_threshold(self) -> float:
+        """Linear schedule for the clustering distance threshold from step 0 through the full ramp."""
+        start = self.config.cluster_threshold_start
+        stop = self.config.cluster_threshold
+        if start is None:
+            return stop
+        if self.config.cluster_threshold_schedule_steps > 0:
+            duration = self.config.cluster_threshold_schedule_steps
         else:
             duration = max(1, self.config.stop_split_at)
         progress = min(1.0, self.step / duration)
