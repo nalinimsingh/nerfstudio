@@ -595,14 +595,14 @@ method_configs["splatfacto"] = TrainerConfig(
     method_name="splatfacto",
     steps_per_eval_image=100,
     steps_per_eval_batch=0,
-    steps_per_save=2000,
+    steps_per_save=500,
     steps_per_eval_all_images=1000,
     max_num_iterations=10000,
     mixed_precision=False,
     pipeline=VanillaPipelineConfig(
         datamanager=FullImageDatamanagerConfig(
-            dataparser=NerfstudioDataParserConfig(load_3D_points=True,auto_scale_poses=False,center_method="none", orientation_method="none"),
-            cache_images_type="uint8",
+            dataparser=NerfstudioDataParserConfig(load_3D_points=True,auto_scale_poses=False,center_method="none", orientation_method="none", eval_mode="all"),
+            cache_images_type="float32",
         ),
         model=SplatfactoModelConfig(),
     ),

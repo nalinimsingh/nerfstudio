@@ -124,43 +124,43 @@ class SplatfactoModelConfig(ModelConfig):
     _target: Type = field(default_factory=lambda: SplatfactoModel)
     warmup_length: int = 500
     """period of steps where refinement is turned off"""
-    refine_every: int = 100
+    refine_every: int = 1000
     """period of steps where gaussians are culled and densified"""
     resolution_schedule: int = 3000
     """training starts at 1/d resolution, every n steps this is doubled"""
     background_color: Literal["random", "black", "white"] = "black"
     """Whether to randomize the background color."""
-    num_downscales: int = 2
+    num_downscales: int = 0
     """at the beginning, resolution is 1/2^d, where d is this number"""
     force_isotropic: bool = True
     """whether to keep isotropic Gaussians"""
-    cull_alpha_thresh: float = 0.005
+    cull_alpha_thresh: float = 1.0
     """Final opacity cull threshold at the end of the schedule (see ``cull_alpha_thresh_start``)."""
-    cull_alpha_thresh_start: Optional[float] = None
+    cull_alpha_thresh_start: Optional[float] = 0.0
     """Initial opacity cull threshold at step 0 of the schedule. ``None`` keeps the threshold
     fixed at ``cull_alpha_thresh``."""
     cull_alpha_schedule_steps: int = 0
     """Total steps (including warmup) over which to ramp the cull threshold. ``0`` (default)
     ramps from step 0 until ``stop_split_at``."""
-    cull_scale_thresh: float = 0.5
+    cull_scale_thresh: float = 0.009
     """threshold of scale for culling huge gaussians"""
     continue_cull_post_densification: bool = True
     """If True, continue to cull gaussians post refinement"""
-    continuous_opacity_cull: bool = False
+    continuous_opacity_cull: bool = True
     """If True, cull gaussians below cull_alpha_thresh after every training step once warmup
     ends. If False, opacity culling only runs at refinement steps."""
-    reset_alpha_every: int = 30
+    reset_alpha_every: int = 10000
     """Every this many refinement steps, reset the alpha"""
-    densify_grad_thresh: float = 0.005
+    densify_grad_thresh: float = 1.0
     """threshold of 2D positional gradient norm for densifying gaussians
     (see ``split_requires_high_grad`` and ``duplicate_gaussians``)"""
-    densify_size_thresh: float = 0.01
+    densify_size_thresh: float = 0.013
     """gaussians larger than this are split; smaller ones are duplicated if ``duplicate_gaussians``"""
-    split_requires_high_grad: bool = True
+    split_requires_high_grad: bool = False
     """If True, only split gaussians whose average 2D positional gradient exceeds ``densify_grad_thresh``."""
     n_split_samples: int = 7
     """number of samples to split gaussians into"""
-    duplicate_gaussians: bool = True
+    duplicate_gaussians: bool = False
     """If True, duplicate small gaussians whose average 2D positional gradient exceeds ``densify_grad_thresh``."""
     sh_degree_interval: int = 1000
     """every n intervals turn on another sh degree"""
@@ -172,21 +172,21 @@ class SplatfactoModelConfig(ModelConfig):
     """stop culling/splitting at this step WRT screen size of gaussians"""
     random_init: bool = False
     """whether to initialize the positions uniformly randomly (not SFM points)"""
-    num_random: int = 10000
+    num_random: int = 100000
     """Number of gaussians to initialize if random init / non-seed locations are used"""
     random_scale: float = 1.0
     "Size of the cube to initialize random gaussians within"
     seed_locations: bool = True
     """If True and seed points are available (and ``random_init`` is False), initialize means from seed XYZ.
     If False, initialize means randomly in ``random_scale`` (same as ``random_init``)."""
-    seed_scales: bool = False
+    seed_scales: bool = True
     """If True, initialize scales from ``seed_scale_log``. If False, estimate scales from k-nearest neighbors."""
     seed_scale_log: float = -5.25
     """Log-scale (stored parameter) used when ``seed_scales`` is True."""
-    seed_opacities: bool = False
+    seed_opacities: bool = True
     """If True and seed opacities are in metadata (and seed locations are used), initialize from them.
     If False, use ``opacity_init`` for all points."""
-    opacity_init: float = 10.0
+    opacity_init: float = 5.0
     """Initial opacity of gaussians when ``seed_opacities`` is False or seed opacities are unavailable"""
     cluster_gaussians: bool = True
     """If True, cluster gaussians based on their distances"""
@@ -220,7 +220,7 @@ class SplatfactoModelConfig(ModelConfig):
     """Dilation (pixels) applied to each support mask after filling holes."""
     ssim_lambda: float = 0.0
     """weight of ssim loss"""
-    stop_split_at: int = 15000
+    stop_split_at: int = 100000
     """stop splitting at this step"""
     sh_degree: int = 3
     """maximum degree of spherical harmonics to use"""
