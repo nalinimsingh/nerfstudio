@@ -135,11 +135,20 @@ class SplatfactoModelConfig(ModelConfig):
     force_isotropic: bool = True
     """whether to keep isotropic Gaussians"""
     cull_alpha_thresh: float = 0.005
-    """threshold of opacity for culling gaussians. One can set it to a lower value (e.g. 0.005) for higher quality."""
+    """Final opacity cull threshold at the end of the schedule (see ``cull_alpha_thresh_start``)."""
+    cull_alpha_thresh_start: Optional[float] = None
+    """Initial opacity cull threshold at step 0 of the schedule. ``None`` keeps the threshold
+    fixed at ``cull_alpha_thresh``."""
+    cull_alpha_schedule_steps: int = 0
+    """Total steps (including warmup) over which to ramp the cull threshold. ``0`` (default)
+    ramps from step 0 until ``stop_split_at``."""
     cull_scale_thresh: float = 0.5
     """threshold of scale for culling huge gaussians"""
     continue_cull_post_densification: bool = True
     """If True, continue to cull gaussians post refinement"""
+    continuous_opacity_cull: bool = False
+    """If True, cull gaussians below cull_alpha_thresh after every training step once warmup
+    ends. If False, opacity culling only runs at refinement steps."""
     reset_alpha_every: int = 30
     """Every this many refinement steps, reset the alpha"""
     densify_grad_thresh: float = 0.005
@@ -667,8 +676,8 @@ class SplatfactoModel(Model):
             writer.put_scalar(name="Gaussians/Dup Count", scalar=num_dup, step=step)
 
             if self.step < self.config.stop_split_at and self.step % reset_interval == self.config.refine_every:
-                # Reset value is set to be twice of the cull_alpha_thresh
-                reset_value = self.config.cull_alpha_thresh * 2.0
+                # Reset value is set to be twice of the current scheduled cull threshold
+                reset_value = self._current_cull_alpha_thresh() * 2.0
                 self.opacities.data = torch.clamp(
                     self.opacities.data,
                     max=torch.tensor(reset_value, device=self.device).item(),
@@ -684,27 +693,73 @@ class SplatfactoModel(Model):
             self.vis_counts = None
             self.max_2Dsize = None
 
-    def cull_gaussians(self, extra_cull_mask: Optional[torch.Tensor] = None):
+    def _slice_densify_stats(self, deleted_mask: torch.Tensor):
+        """Keep densification accumulators aligned when gaussians are removed mid-interval."""
+        keep = ~deleted_mask
+        if self.xys_grad_norm is not None:
+            self.xys_grad_norm = self.xys_grad_norm[keep]
+        if self.vis_counts is not None:
+            self.vis_counts = self.vis_counts[keep]
+        if self.max_2Dsize is not None:
+            self.max_2Dsize = self.max_2Dsize[keep]
+
+    def _current_cull_alpha_thresh(self) -> float:
+        """Linear schedule for the opacity cull threshold from step 0 through the full ramp."""
+        start = self.config.cull_alpha_thresh_start
+        stop = self.config.cull_alpha_thresh
+        if start is None:
+            return stop
+        if self.config.cull_alpha_schedule_steps > 0:
+            duration = self.config.cull_alpha_schedule_steps
+        else:
+            duration = max(1, self.config.stop_split_at)
+        progress = min(1.0, self.step / duration)
+        return start + progress * (stop - start)
+
+    def continuous_opacity_cull_after(self, optimizers: Optimizers, step: int):
+        """Cull low-opacity gaussians every step after warmup."""
+        assert step == self.step
+        if not self.config.continuous_opacity_cull:
+            return
+        if self.step <= self.config.warmup_length:
+            return
+        with torch.no_grad():
+            deleted_mask = self.cull_gaussians(opacity_only=True)
+            if deleted_mask is None:
+                return
+            self._slice_densify_stats(deleted_mask)
+            self.remove_from_all_optim(optimizers, deleted_mask)
+
+    def cull_gaussians(
+        self,
+        extra_cull_mask: Optional[torch.Tensor] = None,
+        opacity_only: bool = False,
+    ):
         """
         This function deletes gaussians with under a certain opacity threshold
         extra_cull_mask: a mask indicates extra gaussians to cull besides existing culling criterion
+        opacity_only: if True, only apply the opacity threshold (for per-step culling)
         """
         n_bef = self.num_points
+        alpha_thresh = self._current_cull_alpha_thresh()
         # cull transparent ones
-        culls = (self.opacities < self.config.cull_alpha_thresh).squeeze()
+        culls = (self.opacities < alpha_thresh).squeeze()
         below_alpha_count = torch.sum(culls).item()
         toobigs_count = 0
-        if extra_cull_mask is not None:
-            culls = culls | extra_cull_mask
-        if self.step > self.config.refine_every * self.config.reset_alpha_every:
-            # cull huge ones
-            toobigs = (torch.exp(self.scales).max(dim=-1).values > self.config.cull_scale_thresh).squeeze()
-            if self.step < self.config.stop_screen_size_at:
-                # cull big screen space
-                if self.max_2Dsize is not None:
-                    toobigs = toobigs | (self.max_2Dsize > self.config.cull_screen_size).squeeze()
-            culls = culls | toobigs
-            toobigs_count = torch.sum(toobigs).item()
+        if not opacity_only:
+            if extra_cull_mask is not None:
+                culls = culls | extra_cull_mask
+            if self.step > self.config.refine_every * self.config.reset_alpha_every:
+                # cull huge ones
+                toobigs = (torch.exp(self.scales).max(dim=-1).values > self.config.cull_scale_thresh).squeeze()
+                if self.step < self.config.stop_screen_size_at:
+                    # cull big screen space
+                    if self.max_2Dsize is not None:
+                        toobigs = toobigs | (self.max_2Dsize > self.config.cull_screen_size).squeeze()
+                culls = culls | toobigs
+                toobigs_count = torch.sum(toobigs).item()
+        if not culls.any():
+            return None
         for name, param in self.gauss_params.items():
             self.gauss_params[name] = torch.nn.Parameter(param[~culls])
 
@@ -807,6 +862,14 @@ class SplatfactoModel(Model):
                 [TrainingCallbackLocation.AFTER_TRAIN_ITERATION],
                 self.refinement_after,
                 update_every_num_iters=self.config.refine_every,
+                args=[training_callback_attributes.optimizers],
+            )
+        )
+        cbs.append(
+            TrainingCallback(
+                [TrainingCallbackLocation.AFTER_TRAIN_ITERATION],
+                self.continuous_opacity_cull_after,
+                update_every_num_iters=1,
                 args=[training_callback_attributes.optimizers],
             )
         )
